@@ -66,6 +66,18 @@ from disk before hitting the API. When `gh::project::item_list` is refused for r
 (`gh::is_rate_limit`), the poller backs off exponentially instead of retrying on schedule —
 continued requests during a secondary limit only extend its window.
 
+**Server-side status filter.** Hidden cards are never fetched: `ProjectConfig::board_spec()`
+builds a `model::BoardSpec` (owner, number, Projects filter `query`) whose query drops the
+`exclude_statuses` that **no preset names** (`server_excluded_statuses`), e.g.
+`-status:"Done","Ready For Testing"` (comma = OR; status-less cards still match). A status
+some preset names explicitly (WeTravelSmart's `Done` preset) is still fetched, because presets
+switch client-side over one snapshot. The same filter goes to `gh project item-list --query`
+and to `PARENT_QUERY`'s `items(query:)`, which also asks `subIssuesSummary` so a parent's
+`done/total` tally (`Item::sub_tally`) still counts the Done children it no longer loads.
+The spec is the snapshot's identity: `cache.rs` hashes the query into the filename, and poll
+snapshots carry it. `BOARD_LIMIT` is 1000; a fetch that stops short (`Board::truncated`, via
+`totalCount`) is flagged in the list title and on export's stderr.
+
 ### Resolution & config (`config/`)
 
 On launch, before touching the terminal, `resolver::resolve(cwd)` maps the current repo to

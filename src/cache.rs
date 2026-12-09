@@ -8,7 +8,7 @@
 //! best-effort: a cache miss or I/O error just means we fall back to the network.
 
 use crate::gh::issue::IssueDetail;
-use crate::model::Item;
+use crate::model::{Board, BoardSpec, Item};
 use directories::ProjectDirs;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -48,12 +48,29 @@ fn cache_dir() -> Option<PathBuf> {
     ProjectDirs::from("", "", "lazytickets").map(|d| d.cache_dir().to_path_buf())
 }
 
-fn board_path(owner: &str, number: u32) -> Option<PathBuf> {
-    Some(
-        cache_dir()?
-            .join("boards")
-            .join(format!("{owner}-{number}.json")),
+/// FNV-1a — a hash that's stable across builds (std's `DefaultHasher` isn't
+/// promised to be), so a cache file written by one release is found by the next.
+fn fnv1a(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// The snapshot file for `spec`. The filter is part of the key: a different
+/// `exclude_statuses` is a different slice of the board, and two projects on one
+/// board can exclude different statuses. (Files from before the filter existed
+/// have no `-q…` suffix and are simply never read again.)
+fn board_file_name(spec: &BoardSpec) -> String {
+    format!(
+        "{}-{}-q{:016x}.json",
+        spec.owner,
+        spec.number,
+        fnv1a(&spec.query)
     )
+}
+
+fn board_path(spec: &BoardSpec) -> Option<PathBuf> {
+    Some(cache_dir()?.join("boards").join(board_file_name(spec)))
 }
 
 fn detail_path(repo: &str, number: u64) -> Option<PathBuf> {
@@ -100,22 +117,42 @@ fn write<T: Serialize + ?Sized>(path: &Path, value: &T) {
 pub struct BoardSnapshot {
     #[serde(default)]
     pub parents: bool,
+    /// Cards the filter matched on GitHub (`Board::total`).
+    #[serde(default)]
+    pub total: usize,
     pub items: Vec<Item>,
 }
 
-pub fn load_board(owner: &str, number: u32) -> Option<Cached<BoardSnapshot>> {
-    read(&board_path(owner, number)?)
+impl BoardSnapshot {
+    pub fn board(&self) -> Board {
+        Board {
+            items: self.items.clone(),
+            total: self.total.max(self.items.len()),
+        }
+    }
 }
 
-pub fn save_board(owner: &str, number: u32, items: &[Item], parents: bool) {
+pub fn load_board(spec: &BoardSpec) -> Option<Cached<BoardSnapshot>> {
+    read(&board_path(spec)?)
+}
+
+pub fn save_board(spec: &BoardSpec, board: &Board, parents: bool) {
     // A borrowing twin of `BoardSnapshot`, so the items aren't cloned to write.
     #[derive(Serialize)]
     struct Out<'a> {
         parents: bool,
+        total: usize,
         items: &'a [Item],
     }
-    if let Some(path) = board_path(owner, number) {
-        write(&path, &Out { parents, items });
+    if let Some(path) = board_path(spec) {
+        write(
+            &path,
+            &Out {
+                parents,
+                total: board.total,
+                items: &board.items,
+            },
+        );
     }
 }
 
@@ -175,10 +212,21 @@ mod tests {
                 repository: "acme/widgets".into(),
                 number: 998,
             }),
+            sub_issues: None,
+        };
+        let spec = BoardSpec {
+            owner: "verify-owner".into(),
+            number: 7,
+            query: "-status:\"Done\"".into(),
+        };
+        let board = Board {
+            items: vec![item],
+            total: 3,
         };
         // Save, then read back through the real path computation + serde.
-        save_board("verify-owner", 7, std::slice::from_ref(&item), true);
-        let back = load_board("verify-owner", 7).expect("cache file should exist");
+        save_board(&spec, &board, true);
+        let back = load_board(&spec).expect("cache file should exist");
+        assert_eq!(back.value.board(), board);
         assert_eq!(back.value.items.len(), 1);
         assert_eq!(back.value.items[0].title, "ROUND-TRIP-PROOF");
         // The sub-issue tree survives the round trip, flag and all — a snapshot
@@ -190,7 +238,35 @@ mod tests {
             "a just-written entry must read as fresh"
         );
         // Clean up so we don't leave a fixture in the user's cache dir.
-        let _ = std::fs::remove_file(board_path("verify-owner", 7).unwrap());
+        let _ = std::fs::remove_file(board_path(&spec).unwrap());
+    }
+
+    #[test]
+    fn board_cache_key_follows_the_query() {
+        let spec = |query: &str| BoardSpec {
+            owner: "YasarMahomedAbbas".into(),
+            number: 5,
+            query: query.into(),
+        };
+        let done = board_file_name(&spec("-status:\"Done\""));
+        assert!(done.starts_with("YasarMahomedAbbas-5-q"));
+        assert!(done.ends_with(".json"));
+        // Same query → same file across runs; a changed exclusion list → a new
+        // file, so a snapshot fetched under the old filter is never served.
+        assert_eq!(done, board_file_name(&spec("-status:\"Done\"")));
+        assert_ne!(done, board_file_name(&spec("")));
+        assert_ne!(done, board_file_name(&spec("-status:\"Done\",\"Backlog\"")));
+        // Pinned, so an accidental hash change (which orphans every cache) shows.
+        assert_eq!(fnv1a(""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a("a"), 0xaf63_dc4c_8601_ec8c);
+    }
+
+    #[test]
+    fn snapshot_without_a_total_reads_as_complete() {
+        // Older snapshots have no `total`; never report them as truncated.
+        let snap: BoardSnapshot = serde_json::from_str(r#"{"parents":true,"items":[]}"#).unwrap();
+        assert_eq!(snap.board().total, 0);
+        assert!(!snap.board().truncated());
     }
 
     #[test]

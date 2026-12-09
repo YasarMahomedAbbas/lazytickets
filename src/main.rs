@@ -14,7 +14,7 @@ mod worktree;
 use app::{App, DetailState, InputMode, Modal};
 use config::Config;
 use config::resolver::{self, Resolution};
-use model::Item;
+use model::{Board, BoardSpec};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use std::sync::Arc;
@@ -137,9 +137,10 @@ async fn main() -> anyhow::Result<()> {
         },
     };
 
-    let result = match load_board(&cfg.board.owner, cfg.board.number).await {
-        Ok(items) => {
-            let mut app = App::new(items, cfg);
+    let result = match load_board(&cfg.board_spec()).await {
+        Ok(board) => {
+            let mut app = App::new(board.items, cfg);
+            app.board_total = board.total;
             run(&mut terminal, &mut app).await
         }
         Err(e) => Err(e),
@@ -209,15 +210,27 @@ async fn run_export(args: &[String]) -> anyhow::Result<()> {
         },
     };
 
-    let items = if refresh {
-        let (items, got_parents) =
-            gh::project::item_list_with_parents(&cfg.board.owner, cfg.board.number).await?;
-        cache::save_board(&cfg.board.owner, cfg.board.number, &items, got_parents);
-        items
+    // The same filtered slice the TUI loads: excluded statuses no preset shows
+    // were never going to appear in the export either.
+    let spec = cfg.board_spec();
+    let board = if refresh {
+        let (board, got_parents) = gh::project::fetch_board(&spec).await?;
+        cache::save_board(&spec, &board, got_parents);
+        board
     } else {
-        load_board(&cfg.board.owner, cfg.board.number).await?
+        load_board(&spec).await?
     };
-    println!("{}", serde_json::to_string(&export::build(&cfg, &items))?);
+    if board.truncated() {
+        eprintln!(
+            "lazytickets: board has {} matching cards; only the first {} were fetched",
+            board.total,
+            board.items.len()
+        );
+    }
+    println!(
+        "{}",
+        serde_json::to_string(&export::build(&cfg, &board.items))?
+    );
     Ok(())
 }
 
@@ -225,8 +238,8 @@ async fn run_export(args: &[String]) -> anyhow::Result<()> {
 /// snapshot without touching the network, otherwise fetch and re-cache it. If the
 /// fetch fails but *any* cached snapshot exists (even stale), fall back to it — so
 /// a rate-limited launch still shows the last-known board instead of an error.
-async fn load_board(owner: &str, number: u32) -> anyhow::Result<Vec<Item>> {
-    let cached = cache::load_board(owner, number);
+async fn load_board(spec: &BoardSpec) -> anyhow::Result<Board> {
+    let cached = cache::load_board(spec);
     if let Some(c) = &cached
         && c.age() < cache::BOARD_TTL
         // A snapshot taken without the sub-issue tree (an older build, or a
@@ -234,15 +247,15 @@ async fn load_board(owner: &str, number: u32) -> anyhow::Result<Vec<Item>> {
         // the TTL expired — refetch instead.
         && c.value.parents
     {
-        return Ok(c.value.items.clone());
+        return Ok(c.value.board());
     }
-    match gh::project::item_list_with_parents(owner, number).await {
-        Ok((items, got_parents)) => {
-            cache::save_board(owner, number, &items, got_parents);
-            Ok(items)
+    match gh::project::fetch_board(spec).await {
+        Ok((board, got_parents)) => {
+            cache::save_board(spec, &board, got_parents);
+            Ok(board)
         }
         Err(e) => match cached {
-            Some(c) => Ok(c.value.items),
+            Some(c) => Ok(c.value.board()),
             None => Err(e),
         },
     }
@@ -284,11 +297,7 @@ async fn run(terminal: &mut DefaultTerminal, app: &mut App) -> anyhow::Result<()
     // `r` force-refresh, both delivering fresh snapshots on the same channel.
     // The handle is re-targeted when the user switches projects (`p`).
     let (poll_tx, mut poll_rx) = mpsc::unbounded_channel::<poll::Snapshot>();
-    let mut poll_handle = poll::spawn(
-        app.config.board.owner.clone(),
-        app.config.board.number,
-        poll_tx.clone(),
-    );
+    let mut poll_handle = poll::spawn(app.config.board_spec(), poll_tx.clone());
 
     loop {
         terminal.draw(|frame| ui::render(frame, app))?;
@@ -556,11 +565,9 @@ async fn run(terminal: &mut DefaultTerminal, app: &mut App) -> anyhow::Result<()
                                 KeyCode::Char('p') => open_project_picker(app),
                                 KeyCode::Char('o') => open_in_browser(app).await,
                                 KeyCode::Char('v') => view_in_editor(app).await,
-                                KeyCode::Char('r') => poll::refresh_now(
-                                    app.config.board.owner.clone(),
-                                    app.config.board.number,
-                                    poll_tx.clone(),
-                                ),
+                                KeyCode::Char('r') => {
+                                    poll::refresh_now(app.config.board_spec(), poll_tx.clone())
+                                }
                                 KeyCode::Char('?') => app.modal = Modal::Help,
                                 _ => {}
                             },
@@ -614,15 +621,17 @@ async fn run(terminal: &mut DefaultTerminal, app: &mut App) -> anyhow::Result<()
                 }
             }
             maybe_poll = poll_rx.recv() => {
-                if let Some((owner, number, items)) = maybe_poll
-                    // Ignore snapshots from a board we've since switched away from.
-                    && owner == app.config.board.owner
-                    && number == app.config.board.number
-                    && items != app.items
+                if let Some((spec, board)) = maybe_poll
+                    // Ignore snapshots from a project we've since switched away from.
+                    && spec == app.config.board_spec()
+                    && (board.items != app.items || board.total != app.board_total)
                 {
                     // External change (or `r`): adopt the snapshot, keep selection.
+                    // A card moved to an excluded status (Done) isn't in it any
+                    // more — it was already hidden client-side, now it's gone.
                     let keep = app.selected().map(|i| i.id.clone());
-                    app.items = items;
+                    app.items = board.items;
+                    app.board_total = board.total;
                     app.recompute(keep);
                 }
             }
@@ -1131,7 +1140,7 @@ async fn confirm_create(app: &mut App, poll_tx: &mpsc::UnboundedSender<poll::Sna
 
     app.modal = Modal::Message(format!("Created #{} on {repo}.{note}", created.number));
     // Pull the board now so the new card shows without waiting for the poll.
-    poll::refresh_now(owner, number, poll_tx.clone());
+    poll::refresh_now(app.config.board_spec(), poll_tx.clone());
 }
 
 /// Open the selected ticket in the browser via `gh issue view --web`.
@@ -1397,12 +1406,13 @@ async fn load_board_into(
             &format!("Loading {} #{}…", project.name, project.board.number),
         );
     });
-    match load_board(&project.board.owner, project.board.number).await {
-        Ok(items) => {
-            let (owner, number) = (project.board.owner.clone(), project.board.number);
-            app.switch_board(project, items);
+    let spec = project.board_spec();
+    match load_board(&spec).await {
+        Ok(board) => {
+            app.switch_board(project, board.items);
+            app.board_total = board.total;
             poll_handle.abort();
-            *poll_handle = poll::spawn(owner, number, poll_tx.clone());
+            *poll_handle = poll::spawn(spec, poll_tx.clone());
         }
         Err(e) => app.modal = Modal::Message(format!("Couldn't load board:\n{e}")),
     }

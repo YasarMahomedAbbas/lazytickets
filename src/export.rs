@@ -64,8 +64,13 @@ pub struct Ticket {
     pub parent: Option<u64>,
     /// Numbers of this card's sub-issues that are on the board, in board order.
     pub sub_issues: Vec<u64>,
-    /// How many of `sub_issues` are done.
+    /// How many sub-issues are done — including ones not in `sub_issues`
+    /// because their status is excluded from the board fetch (GitHub's
+    /// sub-issue summary covers them).
     pub sub_done: usize,
+    /// How many sub-issues the card has in all; `sub_issues` lists only the
+    /// loaded ones. 0 → not a parent.
+    pub sub_total: usize,
 }
 
 /// The area for an item: the first configured area label it carries.
@@ -136,6 +141,9 @@ pub fn build(cfg: &ProjectConfig, items: &[Item]) -> Export {
                         .collect()
                 })
                 .unwrap_or_default();
+            let tally = it
+                .sub_tally(kids.iter().filter(|&&c| done(c)).count(), kids.len())
+                .unwrap_or((0, 0));
             Ticket {
                 number: it.number.expect("filtered to numbered cards"),
                 title: it.title.clone(),
@@ -152,8 +160,9 @@ pub fn build(cfg: &ProjectConfig, items: &[Item]) -> Export {
                     .and_then(|p| by_key.get(p))
                     .filter(|&&p| p != i)
                     .and_then(|&p| items[p].number),
-                sub_done: kids.iter().filter(|&&c| done(c)).count(),
                 sub_issues: kids.iter().filter_map(|&c| items[c].number).collect(),
+                sub_done: tally.0,
+                sub_total: tally.1,
             }
         })
         .collect();
@@ -194,6 +203,7 @@ mod tests {
                 repository: "o/r".into(),
                 number: p,
             }),
+            sub_issues: None,
         }
     }
 

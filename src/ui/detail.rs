@@ -144,19 +144,25 @@ fn relation_lines(app: &App, width: u16) -> Vec<Line<'static>> {
             Span::styled(num, Style::default().fg(NORD_BLUE)),
             Span::styled(title, Style::default().fg(NORD_TEXT)),
         ]));
+    } else if let Some(p) = &item.parent {
+        // The parent isn't loaded — usually because its status is excluded from
+        // the fetch (Done). Still say whose sub-issue this is.
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{G_PARENT} parent  "),
+                Style::default().fg(NORD_CYAN),
+            ),
+            Span::styled(format!("#{} ", p.number), Style::default().fg(NORD_BLUE)),
+            Span::styled("(not on this board view)", Style::default().fg(NORD_MUTED)),
+        ]));
     }
 
     let kids = app.children_of(idx);
-    if !kids.is_empty() {
-        let done = kids
-            .iter()
-            .filter(|&&k| {
-                app.items[k]
-                    .status
-                    .as_deref()
-                    .is_some_and(|s| status_marker(s).0 == NORD_GREEN)
-            })
-            .count();
+    if let Some((done, total)) = app.family(idx, |it| {
+        it.status
+            .as_deref()
+            .is_some_and(|s| status_marker(s).0 == NORD_GREEN)
+    }) {
         lines.push(Line::from(vec![
             Span::styled(format!("{G_PARENT} "), Style::default().fg(NORD_CYAN)),
             Span::styled(
@@ -164,12 +170,8 @@ fn relation_lines(app: &App, width: u16) -> Vec<Line<'static>> {
                 Style::default().fg(NORD_CYAN).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("{done}/{}", kids.len()),
-                Style::default().fg(if done == kids.len() {
-                    NORD_GREEN
-                } else {
-                    NORD_CYAN
-                }),
+                format!("{done}/{total}"),
+                Style::default().fg(if done == total { NORD_GREEN } else { NORD_CYAN }),
             ),
         ]));
         for &k in kids {
@@ -195,6 +197,15 @@ fn relation_lines(app: &App, width: u16) -> Vec<Line<'static>> {
                 ));
             }
             lines.push(Line::from(spans));
+        }
+        // Children the fetch left out (excluded statuses) or that aren't on the
+        // board at all still count in the tally; say where the rest went.
+        let hidden = total.saturating_sub(kids.len());
+        if hidden > 0 {
+            lines.push(Line::from(Span::styled(
+                format!("  + {hidden} more not on this board view"),
+                Style::default().fg(NORD_MUTED),
+            )));
         }
     }
     lines
@@ -546,6 +557,7 @@ mod tests {
             assignees: vec![],
             url: None,
             parent: None,
+            sub_issues: None,
         };
         let mut app = App::new(vec![item], ProjectConfig::travel_smart());
         // Half-blocks needs no terminal query, so it's safe under test.

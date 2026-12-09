@@ -1,6 +1,6 @@
 //! Config types + the pure filtering/ordering logic they drive.
 
-use crate::model::Item;
+use crate::model::{BoardSpec, Item};
 use serde::{Deserialize, Serialize};
 
 /// A single project entry in the global config. Modeled on PLAN.md §4.
@@ -166,6 +166,34 @@ impl ProjectConfig {
         excluded && !preset_wants
     }
 
+    /// The excluded statuses that are never shown in *any* preset, so the board
+    /// fetch can leave them off the wire. A status some preset names explicitly
+    /// (WeTravelSmart's `Done` preset) is still fetched: presets switch
+    /// client-side over one snapshot, so leaving it out would make that preset
+    /// empty — or need a second fetch, cache entry and poller per preset.
+    pub fn server_excluded_statuses(&self) -> Vec<&str> {
+        self.exclude_statuses
+            .iter()
+            .filter(|e| {
+                !self
+                    .presets
+                    .iter()
+                    .any(|p| p.include.statuses.iter().any(|s| s.eq_ignore_ascii_case(e)))
+            })
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// What to fetch for this project: its board, minus the statuses no preset
+    /// can show.
+    pub fn board_spec(&self) -> BoardSpec {
+        BoardSpec {
+            owner: self.board.owner.clone(),
+            number: self.board.number,
+            query: crate::gh::project::status_exclusion_query(&self.server_excluded_statuses()),
+        }
+    }
+
     /// Whether a card pulled in *only* because one of its sub-issues matched
     /// should be shown. It deliberately bypasses the preset's own criteria —
     /// that's the whole point, the parent rarely carries the child's label — but
@@ -283,6 +311,7 @@ mod tests {
             assignees: assignees.iter().map(|s| s.to_string()).collect(),
             url: None,
             parent: None,
+            sub_issues: None,
         }
     }
 
@@ -314,6 +343,33 @@ mod tests {
         let mine = &cfg.presets[1];
         assert!(cfg.keeps(mine, &item("Refine", &[], &["YasarMahomedAbbas"])));
         assert!(!cfg.keeps(mine, &item("Refine", &[], &["someone-else"])));
+    }
+
+    #[test]
+    fn server_side_exclusion_skips_statuses_a_preset_shows() {
+        // travel_smart excludes Done + Backlog; no preset names either, so both
+        // stay off the wire.
+        let mut cfg = ProjectConfig::travel_smart();
+        assert_eq!(cfg.server_excluded_statuses(), vec!["Done", "Backlog"]);
+        assert_eq!(cfg.board_spec().query, r#"-status:"Done","Backlog""#);
+        assert_eq!(cfg.board_spec().owner, "WhiteWolfStudio");
+
+        // A preset that names Done (case-insensitively) needs Done cards in the
+        // snapshot, so only Backlog is dropped server-side.
+        cfg.presets.push(Preset {
+            name: "done".into(),
+            include: Filter {
+                statuses: vec!["done".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(cfg.server_excluded_statuses(), vec!["Backlog"]);
+        assert_eq!(cfg.board_spec().query, r#"-status:"Backlog""#);
+
+        // Nothing excluded → no filter at all.
+        cfg.exclude_statuses.clear();
+        assert_eq!(cfg.board_spec().query, "");
     }
 
     #[test]
