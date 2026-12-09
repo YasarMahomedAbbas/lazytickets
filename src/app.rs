@@ -333,6 +333,9 @@ pub struct App {
     /// list and the parent / sub-issue lines in the detail pane, independent of
     /// whether the preset rolls children up.
     pub children: HashMap<usize, Vec<usize>>,
+    /// Cards the board's filter matched on GitHub. More than `items.len()` means
+    /// the fetch hit its limit — the list title says so rather than hiding it.
+    pub board_total: usize,
     pub list_state: ListState,
     pub detail: DetailState,
     pub detail_cache: HashMap<String, IssueDetail>,
@@ -496,6 +499,7 @@ pub(crate) fn children_of(items: &[Item]) -> HashMap<usize, Vec<usize>> {
 impl App {
     pub fn new(items: Vec<Item>, config: ProjectConfig) -> Self {
         let mut app = Self {
+            board_total: items.len(),
             items,
             config,
             active_preset: 0,
@@ -554,6 +558,7 @@ impl App {
     /// `project_scope` survives — it's a property of the token, not the board.
     pub fn switch_board(&mut self, config: ProjectConfig, items: Vec<Item>) {
         self.config = config;
+        self.board_total = items.len();
         self.items = items;
         self.active_preset = 0;
         self.input_mode = InputMode::Normal;
@@ -812,6 +817,14 @@ impl App {
     /// The board-wide sub-issues of card `i`, in board order.
     pub fn children_of(&self, i: usize) -> &[usize] {
         self.children.get(&i).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// The `done/total` sub-issue tally for card `i` (`Item::sub_tally` over
+    /// its loaded children). `None` when it isn't a parent.
+    pub fn family(&self, i: usize, is_done: impl Fn(&Item) -> bool) -> Option<(usize, usize)> {
+        let kids = self.children_of(i);
+        let done = kids.iter().filter(|&&k| is_done(&self.items[k])).count();
+        self.items[i].sub_tally(done, kids.len())
     }
 
     /// Index of the board card that `item` is a sub-issue of, if it's on the board.
@@ -1132,6 +1145,7 @@ mod tests {
                 repository: "o/r".into(),
                 number: n,
             }),
+            sub_issues: None,
         }
     }
 
@@ -1431,6 +1445,7 @@ mod tests {
             assignees: vec![],
             url: None,
             parent: None,
+            sub_issues: None,
         }
     }
 

@@ -1,6 +1,6 @@
 //! `gh project item-list` → `Vec<Item>`.
 
-use crate::model::{Item, ParentRef};
+use crate::model::{Board, BoardSpec, Item, ParentRef, SubIssues};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -10,6 +10,9 @@ use std::collections::HashMap;
 #[derive(Deserialize)]
 struct RawList {
     items: Vec<RawItem>,
+    /// Cards the query matched on GitHub, whatever `--limit` cut it to.
+    #[serde(default, rename = "totalCount")]
+    total_count: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -33,10 +36,11 @@ struct RawContent {
     repository: Option<String>,
 }
 
-fn parse(bytes: &[u8]) -> Result<Vec<Item>> {
+fn parse(bytes: &[u8]) -> Result<Board> {
     let raw: RawList =
         serde_json::from_slice(bytes).context("parsing gh project item-list JSON")?;
-    Ok(raw
+    let fetched = raw.items.len();
+    let items: Vec<Item> = raw
         .items
         .into_iter()
         .map(|r| Item {
@@ -48,9 +52,35 @@ fn parse(bytes: &[u8]) -> Result<Vec<Item>> {
             number: r.content.as_ref().and_then(|c| c.number),
             repository: r.content.as_ref().and_then(|c| c.repository.clone()),
             url: r.content.and_then(|c| c.url),
-            parent: None, // stitched on by `item_list_with_parents`
+            parent: None,     // stitched on by `fetch_board`
+            sub_issues: None, // likewise
         })
-        .collect())
+        .collect();
+    Ok(Board {
+        total: raw.total_count.unwrap_or(fetched).max(fetched),
+        items,
+    })
+}
+
+/// The Projects filter that leaves `statuses` off the wire, e.g.
+/// `-status:Done,"Ready For Testing"`. Comma-separated values OR together, so
+/// one negated qualifier drops every one of them; cards with *no* status still
+/// match. Values are always quoted (spaces need it, and it's harmless
+/// otherwise). The syntax has no escape for `"`, so a status containing one is
+/// left out here — it's still hidden client-side, just fetched. Empty input →
+/// empty query (every card).
+pub fn status_exclusion_query<S: AsRef<str>>(statuses: &[S]) -> String {
+    let values: Vec<String> = statuses
+        .iter()
+        .map(|s| s.as_ref().trim())
+        .filter(|s| !s.is_empty() && !s.contains('"'))
+        .map(|s| format!("\"{s}\""))
+        .collect();
+    if values.is_empty() {
+        String::new()
+    } else {
+        format!("-status:{}", values.join(","))
+    }
 }
 
 /// A board as listed by `gh project list` — enough for the wizard's picker.
@@ -132,34 +162,47 @@ pub async fn status_options(owner: &str, number: u32) -> Result<Vec<String>> {
         .unwrap_or_default())
 }
 
-/// Cards fetched per board. Comfortably covers current boards; paging is a later
-/// concern if one outgrows it.
-const BOARD_LIMIT: usize = 200;
+/// Most cards fetched per board (`gh` pages through them 100 at a time). The
+/// status filter keeps finished cards off the wire, so this bounds the *visible*
+/// board; one that outgrows it is flagged via `Board::total`, never cut silently.
+const BOARD_LIMIT: usize = 1000;
 
 /// Cards per page of the sub-issue query — must match `first:` in
 /// `PARENT_QUERY`.
 const PARENT_PAGE: usize = 100;
 
-/// Fetch every card on a board, up to `BOARD_LIMIT`.
-pub async fn item_list(owner: &str, number: u32) -> Result<Vec<Item>> {
-    let num = number.to_string();
-    let limit = BOARD_LIMIT.to_string();
-    let bytes = super::run(&[
+/// `gh project item-list` arguments for `spec`; `--query` only when it filters.
+fn item_list_args(spec: &BoardSpec) -> Vec<String> {
+    let mut args: Vec<String> = [
         "project",
         "item-list",
-        &num,
+        &spec.number.to_string(),
         "--owner",
-        owner,
+        &spec.owner,
         "--format",
         "json",
         "--limit",
-        &limit,
-    ])
-    .await?;
-    parse(&bytes)
+        &BOARD_LIMIT.to_string(),
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    if !spec.query.is_empty() {
+        args.push("--query".into());
+        args.push(spec.query.clone());
+    }
+    args
 }
 
-/// The parent/sub-issue tree for a board, as `child → parent`.
+/// Fetch the cards matching `spec.query`, up to `BOARD_LIMIT`.
+pub async fn item_list(spec: &BoardSpec) -> Result<Board> {
+    let args = item_list_args(spec);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    parse(&super::run(&args).await?)
+}
+
+/// The parent/sub-issue tree for a board, as `child → parent`, plus each
+/// issue's `subIssuesSummary`.
 ///
 /// `gh project item-list` doesn't carry the sub-issue relationship, so this is a
 /// separate GraphQL query over the same items, asking only for each issue's
@@ -169,11 +212,16 @@ pub async fn item_list(owner: &str, number: u32) -> Result<Vec<Item>> {
 /// `$OWNER` is substituted with `organization` or `user`: `projectV2` hangs off
 /// both, but GraphQL has no single root field covering the two, and only the
 /// caller's board tells us which the owner is.
+///
+/// `$filter` is the same Projects filter `item_list` passes as `--query`, so
+/// this walks exactly the cards the board shows rather than paging through the
+/// finished ones too. `subIssuesSummary` counts the children that filter leaves
+/// out, which keeps a parent's `done/total` tally honest.
 const PARENT_QUERY: &str = r#"
-query($owner: String!, $number: Int!, $cursor: String) {
+query($owner: String!, $number: Int!, $cursor: String, $filter: String) {
   $OWNER(login: $owner) {
     projectV2(number: $number) {
-      items(first: 100, after: $cursor) {
+      items(first: 100, after: $cursor, query: $filter) {
         pageInfo { hasNextPage endCursor }
         nodes {
           content {
@@ -181,6 +229,7 @@ query($owner: String!, $number: Int!, $cursor: String) {
               number
               repository { nameWithOwner }
               parent { number repository { nameWithOwner } }
+              subIssuesSummary { total completed }
             }
           }
         }
@@ -245,6 +294,23 @@ struct ParentContent {
     repository: Option<RawRepo>,
     #[serde(default)]
     parent: Option<RawParent>,
+    #[serde(default, rename = "subIssuesSummary")]
+    sub_issues: Option<RawSubIssues>,
+}
+
+#[derive(Deserialize)]
+struct RawSubIssues {
+    total: usize,
+    completed: usize,
+}
+
+/// What the sub-issue query yields, keyed by each issue's `(repo, number)`.
+#[derive(Default)]
+pub struct ParentLinks {
+    /// `child → parent`.
+    pub parents: HashMap<ParentRef, ParentRef>,
+    /// Sub-issue counts, for issues that have any.
+    pub summaries: HashMap<ParentRef, SubIssues>,
 }
 
 #[derive(Deserialize)]
@@ -260,7 +326,7 @@ struct RawParent {
 }
 
 /// One page of the parent query, folded into `out`. Returns the next cursor.
-fn fold_page(bytes: &[u8], out: &mut HashMap<ParentRef, ParentRef>) -> Result<Option<String>> {
+fn fold_page(bytes: &[u8], out: &mut ParentLinks) -> Result<Option<String>> {
     let resp: ParentResp =
         serde_json::from_slice(bytes).context("parsing project sub-issue GraphQL JSON")?;
     let holder = resp
@@ -277,21 +343,31 @@ fn fold_page(bytes: &[u8], out: &mut HashMap<ParentRef, ParentRef>) -> Result<Op
         let Some(content) = node.content else {
             continue;
         };
-        let (Some(number), Some(repo), Some(parent)) =
-            (content.number, content.repository, content.parent)
-        else {
+        let (Some(number), Some(repo)) = (content.number, content.repository) else {
             continue;
         };
-        out.insert(
-            ParentRef {
-                repository: repo.name_with_owner,
-                number,
-            },
-            ParentRef {
-                repository: parent.repository.name_with_owner,
-                number: parent.number,
-            },
-        );
+        let key = ParentRef {
+            repository: repo.name_with_owner,
+            number,
+        };
+        if let Some(s) = content.sub_issues.filter(|s| s.total > 0) {
+            out.summaries.insert(
+                key.clone(),
+                SubIssues {
+                    completed: s.completed,
+                    total: s.total,
+                },
+            );
+        }
+        if let Some(parent) = content.parent {
+            out.parents.insert(
+                key,
+                ParentRef {
+                    repository: parent.repository.name_with_owner,
+                    number: parent.number,
+                },
+            );
+        }
     }
     Ok(page
         .page_info
@@ -301,25 +377,31 @@ fn fold_page(bytes: &[u8], out: &mut HashMap<ParentRef, ParentRef>) -> Result<Op
 }
 
 /// Page through the parent query for one owner kind (`organization` / `user`).
-async fn parent_links_as(
-    owner_field: &str,
-    owner: &str,
-    number: u32,
-) -> Result<HashMap<ParentRef, ParentRef>> {
+async fn parent_links_as(owner_field: &str, spec: &BoardSpec) -> Result<ParentLinks> {
     let query = PARENT_QUERY.replace("$OWNER", owner_field);
     // `-F` types its value (the Int the query declares); `-f` keeps a string, so
-    // an all-digits login or cursor can't be coerced into a number.
-    let num = format!("number={number}");
-    let owner_arg = format!("owner={owner}");
+    // an all-digits login, cursor or filter can't be coerced into a number.
+    let num = format!("number={}", spec.number);
+    let owner_arg = format!("owner={}", spec.owner);
     let query_arg = format!("query={query}");
+    let filter_arg = format!("filter={}", spec.query);
 
-    let mut out = HashMap::new();
+    let mut out = ParentLinks::default();
     let mut cursor: Option<String> = None;
     // Stop at the same card count `item_list` returns: links past it point at
     // cards the board view never shows, so they're not worth an extra request.
     for _ in 0..BOARD_LIMIT.div_ceil(PARENT_PAGE) {
         let mut args = vec![
-            "api", "graphql", "-f", &owner_arg, "-F", &num, "-f", &query_arg,
+            "api",
+            "graphql",
+            "-f",
+            &owner_arg,
+            "-F",
+            &num,
+            "-f",
+            &query_arg,
+            "-f",
+            &filter_arg,
         ];
         let cursor_arg;
         if let Some(c) = &cursor {
@@ -338,10 +420,19 @@ async fn parent_links_as(
 
 /// The board's `child → parent` sub-issue links. Tries the owner as an org, then
 /// as a user — `gh` exits non-zero on GraphQL's `NOT_FOUND` for the wrong one.
-pub async fn parent_links(owner: &str, number: u32) -> Result<HashMap<ParentRef, ParentRef>> {
-    match parent_links_as("organization", owner, number).await {
+pub async fn parent_links(spec: &BoardSpec) -> Result<ParentLinks> {
+    match parent_links_as("organization", spec).await {
         Ok(links) => Ok(links),
-        Err(_) => parent_links_as("user", owner, number).await,
+        Err(_) => parent_links_as("user", spec).await,
+    }
+}
+
+/// Fold the sub-issue query's result onto the cards.
+fn stitch(items: &mut [Item], links: &ParentLinks) {
+    for it in items {
+        let key = it.key();
+        it.parent = key.as_ref().and_then(|k| links.parents.get(k).cloned());
+        it.sub_issues = key.as_ref().and_then(|k| links.summaries.get(k).copied());
     }
 }
 
@@ -354,15 +445,13 @@ pub async fn parent_links(owner: &str, number: u32) -> Result<HashMap<ParentRef,
 /// every card top-level, which is exactly the pre-sub-issue behaviour. The
 /// returned flag says whether the tree really came back, so a parent-less
 /// snapshot isn't cached as if it had one.
-pub async fn item_list_with_parents(owner: &str, number: u32) -> Result<(Vec<Item>, bool)> {
-    let mut items = item_list(owner, number).await?;
-    let Ok(links) = parent_links(owner, number).await else {
-        return Ok((items, false));
+pub async fn fetch_board(spec: &BoardSpec) -> Result<(Board, bool)> {
+    let mut board = item_list(spec).await?;
+    let Ok(links) = parent_links(spec).await else {
+        return Ok((board, false));
     };
-    for it in &mut items {
-        it.parent = it.key().and_then(|k| links.get(&k).cloned());
-    }
-    Ok((items, true))
+    stitch(&mut board.items, &links);
+    Ok((board, true))
 }
 
 #[derive(Deserialize)]
@@ -391,8 +480,14 @@ mod tests {
     #[test]
     fn parses_captured_board_fixture() {
         let bytes = include_bytes!("../../tests/fixtures/board.json");
-        let items = parse(bytes).expect("fixture should parse");
+        let board = parse(bytes).expect("fixture should parse");
+        let items = &board.items;
         assert!(!items.is_empty());
+        // Real `gh` output carries `totalCount`; the fixture was trimmed to a few
+        // cards from a 66-card board, which is exactly what a cut-off fetch
+        // looks like.
+        assert_eq!(board.total, 66);
+        assert!(board.truncated());
 
         // Every item has an id and title.
         assert!(items.iter().all(|i| !i.id.is_empty()));
@@ -402,6 +497,62 @@ mod tests {
         assert!(items.iter().any(|i| i.number.is_some()));
         // Parents are stitched on separately, never by `item_list`.
         assert!(items.iter().all(|i| i.parent.is_none()));
+        assert!(items.iter().all(|i| i.sub_issues.is_none()));
+    }
+
+    #[test]
+    fn missing_total_count_falls_back_to_the_fetched_count() {
+        let bytes = br#"{"items":[{"id":"PVTI_1","title":"a","status":"Ready"}]}"#;
+        let board = parse(bytes).unwrap();
+        assert_eq!(board.total, 1);
+        assert!(!board.truncated());
+    }
+
+    #[test]
+    fn total_count_flags_a_truncated_fetch() {
+        let bytes = br#"{"items":[{"id":"PVTI_1","title":"a","status":null}],"totalCount":1300}"#;
+        let board = parse(bytes).unwrap();
+        assert_eq!(board.items.len(), 1);
+        assert_eq!(board.total, 1300);
+        assert!(board.truncated());
+        // A card with no status parses as `None` — the filter must keep these.
+        assert_eq!(board.items[0].status, None);
+    }
+
+    #[test]
+    fn builds_the_status_exclusion_query() {
+        assert_eq!(status_exclusion_query::<&str>(&[]), "");
+        assert_eq!(status_exclusion_query(&["Done"]), r#"-status:"Done""#);
+        // Several values share one negated qualifier (comma = OR), and names with
+        // spaces are quoted.
+        assert_eq!(
+            status_exclusion_query(&["Done", "Ready For Testing"]),
+            r#"-status:"Done","Ready For Testing""#
+        );
+        // Blank names and ones the syntax can't quote are skipped, not mangled.
+        assert_eq!(
+            status_exclusion_query(&["", "Say \"hi\"", "Done"]),
+            r#"-status:"Done""#
+        );
+    }
+
+    fn spec(query: &str) -> BoardSpec {
+        BoardSpec {
+            owner: "YasarMahomedAbbas".into(),
+            number: 5,
+            query: query.into(),
+        }
+    }
+
+    #[test]
+    fn item_list_passes_the_query_only_when_set() {
+        let args = item_list_args(&spec(r#"-status:"Done""#));
+        let q = args.iter().position(|a| a == "--query").expect("--query");
+        assert_eq!(args[q + 1], r#"-status:"Done""#);
+        let l = args.iter().position(|a| a == "--limit").unwrap();
+        assert_eq!(args[l + 1], BOARD_LIMIT.to_string());
+
+        assert!(!item_list_args(&spec("")).iter().any(|a| a == "--query"));
     }
 
     fn parent_ref(number: u64) -> ParentRef {
@@ -414,8 +565,9 @@ mod tests {
     #[test]
     fn folds_captured_sub_issue_fixture() {
         let bytes = include_bytes!("../../tests/fixtures/sub_issues.json");
-        let mut links = HashMap::new();
-        let cursor = fold_page(bytes, &mut links).expect("fixture should parse");
+        let mut out = ParentLinks::default();
+        let cursor = fold_page(bytes, &mut out).expect("fixture should parse");
+        let links = &out.parents;
 
         // Only sub-issues get an entry; top-level cards and the draft (whose
         // `content` is `{}`) contribute nothing.
@@ -435,7 +587,56 @@ mod tests {
         // `user` — a null owner, not an empty board. Treating it as empty would
         // silently drop every link instead of retrying the other root field.
         let bytes = br#"{"data":{"user":null}}"#;
-        let mut links = HashMap::new();
+        let mut links = ParentLinks::default();
         assert!(fold_page(bytes, &mut links).is_err());
+    }
+
+    #[test]
+    fn folds_sub_issue_summaries_and_stitches_them() {
+        // A parent whose Done children were filtered out of the board still
+        // reports them through `subIssuesSummary`.
+        let bytes = br#"{"data":{"user":{"projectV2":{"items":{
+            "pageInfo":{"hasNextPage":false,"endCursor":null},
+            "nodes":[
+              {"content":{"number":53,"repository":{"nameWithOwner":"o/r"},"parent":null,
+                          "subIssuesSummary":{"total":4,"completed":3}}},
+              {"content":{"number":60,"repository":{"nameWithOwner":"o/r"},
+                          "parent":{"number":53,"repository":{"nameWithOwner":"o/r"}},
+                          "subIssuesSummary":{"total":0,"completed":0}}},
+              {"content":{}}
+            ]}}}}}"#;
+        let mut links = ParentLinks::default();
+        assert_eq!(fold_page(bytes, &mut links).unwrap(), None);
+        let key = |n| ParentRef {
+            repository: "o/r".into(),
+            number: n,
+        };
+        assert_eq!(links.parents.get(&key(60)), Some(&key(53)));
+        assert_eq!(
+            links.summaries.get(&key(53)),
+            Some(&SubIssues {
+                completed: 3,
+                total: 4
+            })
+        );
+        // A zero summary isn't stored: the card isn't a parent.
+        assert!(!links.summaries.contains_key(&key(60)));
+
+        let card = |n| Item {
+            id: format!("PVTI_{n}"),
+            number: Some(n),
+            title: "t".into(),
+            repository: Some("o/r".into()),
+            status: None,
+            labels: vec![],
+            assignees: vec![],
+            url: None,
+            parent: None,
+            sub_issues: None,
+        };
+        let mut items = vec![card(53), card(60)];
+        stitch(&mut items, &links);
+        assert_eq!(items[0].sub_issues.map(|s| s.total), Some(4));
+        assert_eq!(items[1].parent, Some(key(53)));
     }
 }

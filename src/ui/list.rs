@@ -92,18 +92,13 @@ fn render_list(frame: &mut Frame, area: Rect, app: &mut App) {
                 } else {
                     None
                 };
-                let kids = app.children_of(i);
-                let done = kids
-                    .iter()
-                    .filter(|&&k| is_done(app.items[k].status.as_deref()))
-                    .count();
-                let family = (!kids.is_empty()).then_some((done, kids.len()));
+                let family = app.family(i, |it| is_done(it.status.as_deref()));
                 card(&app.items[i], content_w, app.show_labels, nest, family)
             }
         })
         .collect();
 
-    let title = Line::from(vec![
+    let mut title = vec![
         Span::styled(format!(" {G_BOARD}  "), Style::default().fg(NORD_CYAN)),
         Span::styled(
             app.config.name.clone(),
@@ -118,7 +113,19 @@ fn render_list(frame: &mut Frame, area: Rect, app: &mut App) {
             Style::default().fg(NORD_AMBER).add_modifier(Modifier::BOLD),
         ),
         Span::styled(" tickets ", Style::default().fg(NORD_MUTED)),
-    ]);
+    ];
+    if app.board_total > app.items.len() {
+        // The fetch hit its limit: never let a cut-off board pass as complete.
+        title.push(Span::styled(
+            format!(
+                " (first {} of {} loaded) ",
+                app.items.len(),
+                app.board_total
+            ),
+            Style::default().fg(NORD_AMBER),
+        ));
+    }
+    let title = Line::from(title);
 
     let list = List::new(rows)
         .block(
@@ -368,6 +375,7 @@ mod tests {
                 repository: "o/r".into(),
                 number: n,
             }),
+            sub_issues: None,
         }
     }
 
